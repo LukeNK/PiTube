@@ -110,20 +110,6 @@ function toggleList(btn) {
     btn.classList.toggle('redBg')
 }
 
-/**
- * Mark an ID as expired. This function will be called either when init or when a function delete a video
- * @param {string} id The ID of the media to mark expired
- * @param {HTMLDivElement} div To indicate that this function was called as a part of initialization and the div was not present in the DOM tree yet
- */
-function markExpired(id, div) {
-    fetch('/expire/' + id);
-    (
-        div
-        || document.getElementById(id)
-    ).classList.add('redBg');
-    if (!div) playerOnended(); // move to the next song
-}
-
 // fetch database
 (async () => {
     database = await fetch('/database').then(res => res.json());
