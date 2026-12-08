@@ -9,14 +9,6 @@ let playerMode = 'm',
     currentPlayer = playerVid,
     playerRandom = false; // if the player is random next song
 
-// check url expiration date
-function expireCheck(url) {
-    url = new URL(url)
-    if (url.searchParams.get('expire') > new Date() / 1000)
-        return true
-    return false
-}
-
 // mode
 function toggleMode(btn) {
     let fromE, toE; // from and to element
@@ -148,21 +140,7 @@ function markExpired(id, div) {
         div.id = id;
         div.innerHTML = `<img src="${database[id].thumbnail_url}" loading="lazy">`;
 
-        // client check links expire to reduce server load
-        if (!expireCheck(database[id].url)) {
-            markExpired(id, div);
-            // recovery function
-            div.addEventListener('click', async ev => {
-                div.style.cursor = 'wait';
-                await fetch('/' + id);
-                database = await fetch('/database').then(res => res.json());
-                div.classList.remove('redBg');
-                div.style.cursor = '';
-                openVid();
-                div.onclick = openVid; // overwrite event listener
-            })
-        } else
-            div.addEventListener('click', openVid)
+        div.addEventListener('click', openVid)
 
         function openVid() {
             if (playingId) document.id(playingId).classList.remove('playing');

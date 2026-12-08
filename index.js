@@ -1,7 +1,16 @@
-const fs = require('fs'),
-    http = require('http'),
-    URL = require('url').URL,
-    ytdl = require('ytdl-core');
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { spawn } from 'node:child_process';
+import { URL } from 'node:url';
+import { Quality, Ytdl, parseVideoId } from '@distube/ytdl-core';
+import ffmpegPath from 'ffmpeg-static';
+
+const ytdl = new Ytdl();
+const mediaDirectory = path.resolve('media');
+const processing = new Map();
+fs.mkdirSync(mediaDirectory, { recursive: true });
 
 let database = {
     save: () => {
@@ -47,17 +56,170 @@ function redirect(res, loc) {
  * @returns {Boolean} True if the link is still valid
  */
 function expireCheck(url) {
+    if (typeof url === 'string' && url.startsWith('/media/'))
+        return true;
     url = new URL(url)
     if (url.searchParams.get('expire') > new Date() / 1000)
         return true
     return false
 }
 
+async function downloadStream(info, options, destination) {
+    await pipeline(
+        ytdl.download(info, options),
+        fs.createWriteStream(destination)
+    );
+}
+
+function runFfmpeg(args) {
+    return new Promise((resolve, reject) => {
+        const ffmpeg = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+        let stderr = '';
+
+        ffmpeg.stderr.on('data', chunk => stderr += chunk);
+        ffmpeg.on('error', reject);
+        ffmpeg.on('close', code => {
+            if (code === 0) resolve();
+            else reject(new Error(`FFmpeg exited with code ${code}: ${stderr.slice(-2000)}`));
+        });
+    });
+}
+
+async function buildLocalMedia(id) {
+    if (!ffmpegPath)
+        throw new Error('FFmpeg binary is unavailable');
+
+    const videoTemp = path.join(mediaDirectory, `${id}.video.tmp`);
+    const audioTemp = path.join(mediaDirectory, `${id}.audio.tmp`);
+    const videoOutput = path.join(mediaDirectory, `${id}.mp4`);
+    const audioOutput = path.join(mediaDirectory, `${id}.m4a`);
+    let completed = false;
+
+    try {
+        await Promise.all([
+            fs.promises.rm(videoOutput, { force: true }),
+            fs.promises.rm(audioOutput, { force: true })
+        ]);
+        const info = await ytdl.getInfo(`https://youtube.com/watch?v=${id}`);
+
+        await Promise.all([
+            downloadStream(
+                info,
+                { quality: Quality.HighestVideo, filter: { hasAudio: false, hasVideo: true } },
+                videoTemp
+            ),
+            downloadStream(
+                info,
+                { quality: Quality.HighestAudio, filter: { hasAudio: true, hasVideo: false } },
+                audioTemp
+            )
+        ]);
+
+        await runFfmpeg([
+            '-y',
+            '-i', videoTemp,
+            '-i', audioTemp,
+            '-map', '0:v:0',
+            '-map', '1:a:0',
+            '-c:v', 'libx264',
+            '-c:a', 'aac',
+            '-shortest',
+            '-movflags', '+faststart',
+            videoOutput
+        ]);
+
+        await runFfmpeg([
+            '-y',
+            '-i', audioTemp,
+            '-vn',
+            '-c:a', 'aac',
+            '-movflags', '+faststart',
+            audioOutput
+        ]);
+
+        database[id] = {
+            title: info.videoDetails.title,
+            description: info.videoDetails.description || '',
+            author: info.videoDetails.author.name,
+            author_url: info.videoDetails.author.url,
+            length: info.videoDetails.lengthSeconds,
+            thumbnail_url: info.videoDetails.thumbnails[0]?.url || '',
+            url: `/media/${id}.mp4`,
+            aUrl: `/media/${id}.m4a`
+        };
+        database.save();
+        completed = true;
+    } finally {
+        await Promise.all([
+            fs.promises.rm(videoTemp, { force: true }),
+            fs.promises.rm(audioTemp, { force: true }),
+            completed
+                ? Promise.resolve()
+                : Promise.all([
+                    fs.promises.rm(videoOutput, { force: true }),
+                    fs.promises.rm(audioOutput, { force: true })
+                ])
+        ]);
+    }
+}
+
+async function getOrBuildLocalMedia(id) {
+    const videoFile = path.join(mediaDirectory, `${id}.mp4`);
+    if (database[id]?.url?.startsWith('/media/') && fs.existsSync(videoFile))
+        return;
+
+    if (!processing.has(id))
+        processing.set(id, buildLocalMedia(id).finally(() => processing.delete(id)));
+
+    await processing.get(id);
+}
+
+function serveFile(req, res, filePath, contentType) {
+    fs.stat(filePath, (err, stats) => {
+        if (err || !stats.isFile()) {
+            res.writeHead(404);
+            res.end('File not found');
+            return;
+        }
+
+        const range = req.headers.range;
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Type', contentType);
+
+        if (range) {
+            const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+            if (!match) {
+                res.writeHead(416, { 'Content-Range': `bytes */${stats.size}` });
+                res.end();
+                return;
+            }
+
+            const start = match[1] ? Number(match[1]) : 0;
+            const end = match[2] ? Number(match[2]) : stats.size - 1;
+            if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || end >= stats.size) {
+                res.writeHead(416, { 'Content-Range': `bytes */${stats.size}` });
+                res.end();
+                return;
+            }
+
+            res.writeHead(206, {
+                'Content-Range': `bytes ${start}-${end}/${stats.size}`,
+                'Content-Length': end - start + 1
+            });
+            fs.createReadStream(filePath, { start, end }).pipe(res);
+            return;
+        }
+
+        res.writeHead(200, { 'Content-Length': stats.size });
+        fs.createReadStream(filePath).pipe(res);
+    });
+}
+
 http.createServer((req, res) => {
     let data = '';
     req.on('data', c => data += c);
 
-    req.on('end', () => {
+    req.on('end', async () => {
         let url = new URL(req.url, `http://${req.headers.host}`);
 
         if (url.pathname == '/')
@@ -75,6 +237,22 @@ http.createServer((req, res) => {
             // static client files
             res.write(fs.readFileSync('.' + url.pathname, 'utf-8'));
             return res.end();
+        } else if (url.pathname.startsWith('/media/')) {
+            const mediaMatch = /^\/media\/([a-zA-Z0-9_-]+)\.(mp4|m4a)$/.exec(url.pathname);
+            if (!mediaMatch) {
+                res.writeHead(404);
+                res.end('File not found');
+                return;
+            }
+
+            const filePath = path.join(mediaDirectory, `${mediaMatch[1]}.${mediaMatch[2]}`);
+            serveFile(
+                req,
+                res,
+                filePath,
+                mediaMatch[2] === 'mp4' ? 'video/mp4' : 'audio/mp4'
+            );
+            return;
         } else if (url.pathname.startsWith('/watch'))
             // video param, use for simple replace Youtube links
             url = new URL('/' + url.searchParams.get('v'), `http://${req.headers.host}`);
@@ -84,6 +262,10 @@ http.createServer((req, res) => {
             console.log('[Expire] ' + id)
             database[id] = undefined;
             database.save();
+            await Promise.all([
+                fs.promises.rm(path.join(mediaDirectory, `${id}.mp4`), { force: true }),
+                fs.promises.rm(path.join(mediaDirectory, `${id}.m4a`), { force: true })
+            ]);
             return res.end();
         }
 
@@ -91,45 +273,20 @@ http.createServer((req, res) => {
         let id = url.pathname.slice(1); // slice the slash
 
         // validate id
-        if (!ytdl.validateID(id)) {
+        if (!parseVideoId(id)) {
             res.writeHead(404, 'URL not found');
             res.write('URL not found');
             return res.end();
         }
 
-        // if id exists in database, parse expire
-        if (database[id] && expireCheck(database[id].url))
+        try {
+            console.log('[Download and merge] ' + id);
+            await getOrBuildLocalMedia(id);
             return redirect(res, `/client/index.html#` + id);
-
-        // get download link
-        console.log('[Download] ' + id);
-        ytdl.getInfo(`https://youtube.com/watch?v=${id}`).then(info => {
-            database[id] = {
-                title: info.videoDetails.title,
-                description: info.videoDetails.description,
-                author: info.videoDetails.author.name,
-                author_url: info.videoDetails.author.channel_url,
-                length: info.videoDetails.lengthSeconds,
-                thumbnail_url: info.videoDetails.thumbnails[0].url,
-            }
-
-            info.formats.forEach(vid => {
-                if (
-                    vid.hasAudio && vid.hasVideo
-                    && vid.container == 'mp4'
-                    && !database[id].url // empty
-                )
-                    database[id].url = vid.url;
-                if (
-                    vid.hasAudio && !vid.hasVideo
-                    && vid.container == 'mp4' // added to support my old phone
-                    && !database[id].aUrl
-                )
-                    database[id].aUrl = vid.url;
-            });
-
-            redirect(res, `/client/index.html#` + id);
-            database.save();
-        });
+        } catch (err) {
+            console.error(`[Download failed] ${id}`, err);
+            res.writeHead(500);
+            res.end('Could not download and merge this video');
+        }
     })
 }).listen(8080);
