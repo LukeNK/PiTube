@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { URL } from 'node:url';
-import { Quality, Ytdl, parseVideoId } from '@distube/ytdl-core';
+import { chooseFormat, Quality, Ytdl, parseVideoId } from '@distube/ytdl-core';
 import ffmpegPath from 'ffmpeg-static';
 
 const ytdl = new Ytdl();
@@ -101,13 +101,24 @@ async function buildLocalMedia(id) {
             fs.promises.rm(audioOutput, { force: true })
         ]);
         const info = await ytdl.getInfo(`https://youtube.com/watch?v=${id}`);
+        const videoFilter = { hasAudio: false, hasVideo: true };
+        let videoOptions = { quality: Quality.HighestVideo, filter: videoFilter };
+
+        // If the video is longer than 10 minutes, use a lower quality
+        if (info.videoDetails.lengthSeconds > 10 * 60) {
+            const mediumFormats = info.formats.filter(format =>
+                format.hasVideo && !format.hasAudio && format.height <= 720
+            );
+            const availableFormats = mediumFormats.length ? mediumFormats : info.formats;
+            const quality = mediumFormats.length ? Quality.HighestVideo : Quality.LowestVideo;
+
+            videoOptions = {
+                format: chooseFormat(availableFormats, { quality, filter: videoFilter })
+            };
+        }
 
         await Promise.all([
-            downloadStream(
-                info,
-                { quality: Quality.HighestVideo, filter: { hasAudio: false, hasVideo: true } },
-                videoTemp
-            ),
+            downloadStream(info, videoOptions, videoTemp),
             downloadStream(
                 info,
                 { quality: Quality.HighestAudio, filter: { hasAudio: true, hasVideo: false } },
